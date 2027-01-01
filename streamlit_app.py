@@ -11,10 +11,11 @@ disable_pillow_image_math()
 import streamlit as st
 import results_ui
 
+import ai_ui
 import knowledge
 import research
 from battery import (
-    BPX_EXAMPLE, EXAMPLE, GEOMETRY, MODEL_GUIDE, MODEL_PHYSICS, MODELS, THERMAL, Plan,
+    BPX_EXAMPLE, BUILT_IN_CELLS, EXAMPLE, GEOMETRY, MODEL_GUIDE, MODEL_PHYSICS, MODELS, THERMAL, Plan,
     cell_catalog, cell_values, geometry_defaults, import_bpx, normalize, parse_request, pybamm,
     recommended_model, solve, validate,
 )
@@ -57,7 +58,14 @@ def apply_request() -> None:
     )):
         st.session_state.parse_error = "任务参数必须是有限的数字。"
         return
+    st.session_state.pop("ai_draft", None)
+    fill_request_plan(plan, assumed)
+
+
+def fill_request_plan(plan: Plan, assumed=(), provider=None) -> None:
+    query = st.session_state.request
     st.session_state.parse_error = ""
+    st.session_state.plan_provider = provider
     previous = st.session_state.get("applied_request")
     st.session_state.applied_request = query
     st.session_state.assumed = assumed
@@ -86,6 +94,8 @@ def load_into_workspace(run: research.ResearchRun) -> None:
     st.session_state.applied_request = run.request
     st.session_state.parse_error = ""
     st.session_state.assumed = []
+    st.session_state.plan_provider = None
+    st.session_state.pop("ai_draft", None)
     fill_plan(run.plan)
     st.session_state.parent_id = run.record_id
     st.session_state.objective = run.objective
@@ -139,6 +149,46 @@ def new_study() -> None:
     apply_request()
 
 
+def load_ai_draft(draft, provider, query, run=None) -> None:
+    if draft.plan is None or (run is None and state.request != query):
+        return
+    rule = knowledge.load_rules().get(draft.plan.cell)
+    errors, _ = knowledge.check_plan(draft.plan, rule)
+    if errors:
+        return
+    if run is not None:
+        load_into_workspace(run)
+        state.request = query
+        state.title_input = f"{run.title[:85]} · AI 变体"
+        state.objective = query[:500]
+    fill_request_plan(draft.plan, draft.assumed, provider)
+    state.pop("ai_draft", None)
+    st.toast("草案已载入工况表。核对后点击「运行并保存」。")
+
+
+def begin_research_from_hint(hint) -> None:
+    new_study()
+    state.request = hint
+    state.navigation = "仿真工作台"
+
+
+def plan_revision_from_hint(record_id, hint) -> None:
+    state[f"view_{record_id}"] = "版本对比"
+    state[f"revision_{record_id}_query"] = hint
+
+
+def review_results(task, run, entries, scores=None) -> None:
+    context = results_ui.assistant_context(run, entries, scores)
+    hint = f"{run.plan.model} {run.plan.cell} {'实测误差' if entries else '放电工况'}"
+    scope = f"review_{task}_{run.record_id}"
+    next_action = None
+    if run.results and run.plan.cell in BUILT_IN_CELLS:
+        next_action = lambda hint: plan_revision_from_hint(run.record_id, hint)
+    ai_ui.review_panel(ai_settings, task, context, scope=scope, hint=hint, record=True, next_action=next_action)
+    if task == "版本对比" and run.plan.cell in BUILT_IN_CELLS:
+        ai_ui.plan_panel(ai_settings, "", load_ai_draft, scope=f"revision_{run.record_id}", run=run, context=context)
+
+
 def workspace() -> None:
     with st.container(border=True):
         with st.container(horizontal=True, vertical_alignment="center"):
@@ -150,7 +200,8 @@ def workspace() -> None:
             help="可填写电芯、模型、放电倍率、SOC、截止电压、时长，也可指定集总热模型和层厚。",
         )
         with st.container(horizontal=True):
-            st.button("生成仿真方案", on_click=apply_request, icon=":material/auto_awesome:")
+            st.button("生成仿真方案", on_click=apply_request, icon=":material/tune:",
+                      help="在本机按规则解析，无需 API Key。")
             st.button("使用公开验证案例", on_click=ecker_plan, icon=":material/science:")
         if st.session_state.parse_error:
             st.error(st.session_state.parse_error)
@@ -158,6 +209,10 @@ def workspace() -> None:
             st.caption("需求已修改。生成方案后即可执行当前请求。")
         elif st.session_state.assumed:
             st.caption(f"使用默认值的字段：{'、'.join(st.session_state.assumed)}。可在下方修改。")
+        if state.get("plan_provider") and state.request == state.applied_request:
+            st.caption(f"已载入 {state.plan_provider} 草案。请核对下方的仿真参数。")
+        if workspace_tab.open:
+            ai_ui.plan_panel(ai_settings, state.request, load_ai_draft)
 
     left, right = st.columns([3, 2], gap="medium")
     with left, st.container(border=True):
@@ -178,7 +233,7 @@ def workspace() -> None:
         thermal.selectbox("热模型", THERMAL, format_func=THERMAL.get, key="thermal")
         run_all = st.checkbox("同时运行 SPM、SPMe 和 DFN", key="run_all",
                               help="相同电芯和工况下分别求解，自动关联三条记录，先展示上方选定的模型。")
-        rate_input = st.text_input("放电倍率 / C", key="rate_input", max_chars=120, help="填数值，多个倍率用逗号分隔，例如 0.5, 1, 2。")
+        rate_input = st.text_input("放电倍率 / C", key="rate_input", max_chars=220, help="填数值，多个倍率用逗号分隔，例如 0.5, 1, 2。")
         try:
             rates = tuple(dict.fromkeys(float(field.strip()) for field in normalize(rate_input).replace("、", ",").split(",") if field.strip()))
         except ValueError:
@@ -208,10 +263,8 @@ def workspace() -> None:
             st.session_state.initial_soc_pct, st.session_state.cutoff_v, st.session_state.duration_min,
             st.session_state.thermal, tuple(geometry), st.session_state.initial_from_parameters,
         )
-        errors, notes = validate(plan)
         rule = knowledge.load_rules().get(plan.cell)
-        if rule and any(rate > rule.max_rate for rate in rates):
-            errors.append(f"超出 {plan.cell} 的实验室倍率上限 {rule.max_rate:g}C。请核对右侧规则。")
+        errors, notes = knowledge.check_plan(plan, rule)
         if not title.strip():
             errors.append("请给这次运行填写名称。")
 
@@ -265,6 +318,8 @@ def workspace() -> None:
             _, checks = validate(variant)
             if rule:
                 checks.append(f"实验室倍率上限 {rule.max_rate:g}C · {rule.source}")
+            if state.get("plan_provider"):
+                checks.append(f"初始工况来自 {state.plan_provider} 草案，由研究者在工作台确认。")
             results, failures = [], []
             for position, rate in enumerate(rates):
                 fraction = (index * len(rates) + position) / (len(rates) * len(candidates))
@@ -323,6 +378,12 @@ def model_library() -> None:
     st.markdown(f"[PyBaMM 官方模型与案例]({MODEL_GUIDE}) · [选型说明]({MODEL_PHYSICS})")
     model_choices = [name for name, description in MODELS.items() if query.strip() in normalize(" ".join((name, *description)))]
     cell_choices = [name for name, cell in cells.items() if query.strip() in normalize(" ".join((name, cell.label, *cell.aliases)))]
+    ai_ui.review_panel(
+        ai_settings, "模型选型",
+        {"模型库": MODELS, "内置电芯": {name: cell.label for name, cell in BUILT_IN_CELLS.items()}},
+        scope="catalog", hint=query or "SPM SPMe DFN 选型",
+        next_action=begin_research_from_hint, action_label="将建议带到仿真工作台",
+    )
     if not model_choices and not cell_choices:
         st.info("没有匹配项。可尝试模型缩写或电芯参数集名称。")
         return
@@ -355,6 +416,9 @@ def knowledge_library() -> None:
                     st.success(f"已索引 {count} 条资料片段。" if count else "这份文件已在知识库中。")
                 except (OSError, DatabaseError, ValueError) as error:
                     st.text(str(error))
+        ai_ui.review_panel(ai_settings, "知识与规则", {"适用范围": "锂离子单电芯恒流放电"},
+                           scope="knowledge", hint=query or "截止电压 倍率 温度",
+                           next_action=begin_research_from_hint, action_label="将建议带到仿真工作台")
         hits = knowledge.search(query, 10)
         if not hits:
             st.caption("没有找到相关资料。")
@@ -401,10 +465,11 @@ def history() -> None:
         state.selected_run = state.last_record if state.get("last_record") in options else next(iter(options))
     selected = st.selectbox("研究记录", list(options), format_func=options.get, key="selected_run")
     state.last_record = selected
-    results_ui.display(research.load(selected), records, load_into_workspace)
+    results_ui.display(research.load(selected), records, load_into_workspace, review_results)
 
 
 state = st.session_state
+ai_settings = ai_ui.settings()
 cells = cell_catalog()
 if "applied_request" not in state:
     new_study()

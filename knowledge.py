@@ -13,7 +13,7 @@ from pathlib import Path
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
-from battery import BUILT_IN_CELLS, MODEL_PHYSICS, cell_catalog, normalize
+from battery import BUILT_IN_CELLS, MODEL_PHYSICS, Plan, cell_catalog, normalize, validate
 
 
 LIBRARY = Path(__file__).resolve().parent / "data" / "library.sqlite3"
@@ -143,11 +143,12 @@ def terms(text: str) -> set[str]:
     return tokens
 
 
-def search(query: str, limit: int = 6, path: Path = LIBRARY) -> list[Reference]:
+def search(query: str, limit: int = 6, path: Path = LIBRARY, *,
+           include_uploaded: bool = True) -> list[Reference]:
     query_tokens = terms(query)
     def records():
         yield from BUILT_INS
-        if path.is_file():
+        if include_uploaded and path.is_file():
             with closing(connect(path)) as db:
                 yield from (
                     Reference(name, content, page=page)
@@ -186,6 +187,14 @@ def load_rules(path: Path = LIBRARY) -> dict[str, RateRule]:
         return {}
     with closing(connect(path)) as db:
         return {cell: RateRule(cell, rate, source) for cell, rate, source in db.execute("SELECT * FROM rate_rules")}
+
+
+def check_plan(plan: Plan, rule: RateRule | None) -> tuple[list[str], list[str]]:
+    """Apply the same physical and lab checks to drafts and editable plans."""
+    errors, notes = validate(plan)
+    if rule and any(rate > rule.max_rate for rate in plan.rates):
+        errors.append(f"超出 {plan.cell} 的实验室倍率上限 {rule.max_rate:g}C。")
+    return errors, notes
 
 
 def delete_rule(cell: str, path: Path = LIBRARY) -> None:

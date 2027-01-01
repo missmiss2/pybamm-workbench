@@ -2,14 +2,17 @@
 
 from dataclasses import replace
 from pathlib import Path
+import json
 import sys
 import tempfile
 import unittest
 from importlib import import_module
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
+import ai_planner
+import ai_ui
 import archive
 import battery
 import knowledge
@@ -41,6 +44,96 @@ class WorkbenchTests(unittest.TestCase):
         with patch.dict(sys.modules, {"PIL._imagingmath": object()}):
             with self.assertRaises(RuntimeError):
                 disable_pillow_image_math()
+
+    def test_ai_draft_converts_current_and_uses_lab_limit(self):
+        raw = {"status": "ready", "message": "一组恒流放电", "plan": {
+            "mode": "constant_current_discharge", "cell": "Chen2020",
+            "loads": [2.5, 10], "load_unit": "A", "cutoff_v": 2.8,
+        }}
+        draft = ai_planner.decode_draft(json.dumps(raw))
+        self.assertEqual(draft.plan.rates, (0.5, 2.0))
+        self.assertEqual(draft.plan.model, "DFN")
+        self.assertIn("初始 SOC", draft.assumed)
+        rule = knowledge.RateRule("Chen2020", 1.5, "临时实验记录")
+        self.assertIn("1.5C", knowledge.check_plan(draft.plan, rule)[0][0])
+        self.assertEqual(knowledge.check_plan(draft.plan, None)[0], [])
+
+    def test_ai_revision_keeps_unedited_conditions(self):
+        base = replace(self.plan, thermal="lumped", rates=(0.5, 1.), temperature_c=35.,
+                       initial_soc_pct=83., cutoff_v=3., duration_min=70.,
+                       geometry_um=(("负极厚度", 78.),))
+        raw = {"status": "ready", "message": "控制工况，切换模型", "plan": {
+            "mode": "constant_current_discharge", "model": "DFN",
+        }}
+        draft = ai_planner.decode_draft(json.dumps(raw), base)
+        self.assertEqual(draft.plan, replace(base, model="DFN"))
+
+    def test_ai_review_uses_aggregates(self):
+        content = json.dumps({"summary": "重叠覆盖不足", "observations": ["仅比较共同点"],
+                              "next_steps": ["补齐截止条件"]})
+        with patch("ai_planner.complete_json", return_value=content) as complete:
+            review = ai_planner.request_review(
+                "OpenAI", "gpt-4.1-mini", "unit-" + "credential", "实测验证", "",
+                {"RMSE / mV": 32, "覆盖": "6/10"}, [],
+            )
+        self.assertEqual(review.next_steps, ("补齐截止条件",))
+        self.assertIn("校准与独立验证必须区分", complete.call_args.args[3])
+        self.assertIn("未设验收阈值时仍可解读已计算的误差", complete.call_args.args[3])
+
+    def test_ai_invalid_response_is_rejected(self):
+        plan = {"mode": "constant_current_discharge", "cell": "Chen2020",
+                "loads": [1], "load_unit": "C"}
+        for changes in ({"loads": [True]}, {"loads": [float("nan")]}, {"mode": "pulse"},
+                        {"python": "test"}, {"cell": "custom"}, {"thermal": []}):
+            payload = {"status": "ready", "message": "草案", "plan": plan | changes}
+            with self.subTest(changes=changes), self.assertRaises(ai_planner.PlannerError):
+                ai_planner.decode_draft(json.dumps(payload))
+        draft = ai_planner.decode_draft('{"status":"clarify","message":"请给电流或倍率","plan":null}')
+        self.assertIsNone(draft.plan)
+
+    def test_bailian_routes_by_task_and_respects_manual_model(self):
+        automatic = ai_ui.Settings("阿里云百炼", None, "")
+        for task in ("工况草案", "模型选型", "知识与规则", "仿真数据", "模型详情"):
+            with self.subTest(task=task):
+                self.assertEqual(automatic.model_for(task), "qwen-flash")
+        for task in ("实测验证", "版本对比", "下一版工况", "研究报告"):
+            with self.subTest(task=task):
+                self.assertEqual(automatic.model_for(task), "qwen3.7-plus")
+        manual = replace(automatic, model="qwen-flash")
+        self.assertEqual(manual.model_for("研究报告"), "qwen-flash")
+        self.assertEqual(ai_ui.Settings("OpenAI", "gpt-4.1-mini", "").model_for("研究报告"), "gpt-4.1-mini")
+
+    def test_bailian_workspace_endpoint(self):
+        base = "https://example.cn-beijing.maas.aliyuncs.com"
+        for path in ("", "/api/v1", "/compatible-mode/v1/"):
+            self.assertEqual(ai_planner.bailian_chat_url(base + path),
+                             base + "/compatible-mode/v1/chat/completions")
+        for url in (base + ".example.com", base + "/api/v1?token=test", base.replace("https", "http"),
+                    "https://example@cn-beijing.maas.aliyuncs.com", "https://localhost"):
+            with self.subTest(url=url), self.assertRaises(ai_planner.PlannerError):
+                ai_planner.bailian_chat_url(url)
+
+    def test_ai_uses_only_chosen_provider_and_sanitizes_api_errors(self):
+        fake_secret = "unit-" + "credential"
+        remote = MagicMock()
+        response = remote.post.return_value.__enter__.return_value
+        response.status_code = 401
+        with patch("ai_planner.requests.Session") as get_session:
+            get_session.return_value.__enter__.return_value = remote
+            with self.assertRaises(ai_planner.PlannerError) as err:
+                ai_planner.request_draft("DeepSeek", "deepseek-flash", fake_secret, "恒流放电", [])
+        self.assertNotIn(fake_secret, str(err.exception))
+        args, kwargs = remote.post.call_args
+        self.assertEqual(args, ("https://api.deepseek.com/chat/completions",))
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer " + fake_secret)
+        self.assertFalse(kwargs["allow_redirects"])
+        self.assertNotIn(fake_secret, json.dumps(kwargs["json"]))
+        response.iter_content.assert_not_called()
+
+    def test_private_references_can_be_excluded(self):
+        knowledge.ingest("private.txt", "只有本机资料找到专用检索词。".encode(), self.path)
+        self.assertTrue(knowledge.search("专用检索词", path=self.path))
+        self.assertFalse(knowledge.search("专用检索词", path=self.path, include_uploaded=False))
 
     def test_chinese_units(self):
         plan, _ = battery.parse_request("初始80% SOC，以C/2放电，30min后停止")

@@ -1,5 +1,6 @@
 """Inspect a saved version, its simulated time series and experimental evidence."""
 
+from dataclasses import asdict
 from sqlite3 import Error as DatabaseError
 
 import altair as alt
@@ -176,8 +177,9 @@ def validation(run, entries):
         } for item in entries], hide_index=True)
         labels = {item.entry_id: f"#{item.entry_id} · {item.rate:g}C · {item.purpose} · {item.source}" for item in entries}
         number = st.selectbox("查看验证", list(labels), format_func=labels.get, key=f"assessment_{key}")
-        show_error(next(item for item in entries if item.entry_id == number))
-        return
+        item = next(item for item in entries if item.entry_id == number)
+        show_error(item)
+        return item
     is_public = method == "Ecker 公开实测"
     if is_public:
         st.markdown(f"[Ecker 电芯实测工况和数据来源]({knowledge.VALIDATION_GUIDE})")
@@ -215,6 +217,7 @@ def validation(run, entries):
             st.session_state.saved_result = (key, number)
             st.rerun()
         show_error(item)
+        return item
     except (OSError, DatabaseError, RequestException, ValueError) as error:
         if isinstance(error, ValueError):
             st.text(str(error))
@@ -282,9 +285,44 @@ def compare_runs(run, entries, records):
     st.caption("请核对初始状态、几何、热边界和截止条件。筛选版本后，另用独立实验检验泛化误差。")
     st.download_button("下载同基准对比 CSV", scores.to_csv(index=False).encode("utf-8-sig"),
                        "benchmark.csv", "text/csv", on_click="ignore")
+    return scores.to_dict("records")
 
 
-def display(run, records, load_into_workspace):
+def assistant_context(run, entries, scores=None) -> dict:
+    """Limit remote input to parameters and metrics, excluding raw data and notes."""
+    plan = asdict(run.plan)
+    if plan["cell"].startswith("BPX-"):
+        plan["cell"] = "本地 BPX 参数集"
+    summary = archive.summary(run)
+    time_ranges = {
+        result.rate: [float(result.data.time_s.iloc[0]), float(result.data.time_s.iloc[-1])]
+        for result in run.results if not result.data.empty
+    }
+    for row in summary:
+        if row["终止原因"] not in {"达到截止电压", "达到最长时长"}:
+            row["终止原因"] = "其他求解事件"
+    return {
+        "工况": plan, "PyBaMM 版本": run.version, "仿真摘要": summary,
+        "求解失败倍率": [item["rate"] for item in run.failures],
+        "实测误差摘要": [
+            {
+                "倍率 / C": item.rate, "用途": item.purpose, "已归档": item.entry_id is not None,
+                "RMSE / mV": item.metrics["rmse_mv"], "MAE / mV": item.metrics["mae_mv"],
+                "平均偏差（仿真减实测）/ mV": item.metrics["bias_mv"],
+                "最大绝对误差 / mV": item.metrics["max_abs_mv"],
+                "参与计算的实测点数": item.metrics["used"], "实测总点数": item.metrics["total"],
+                "重叠时间区间 / s": [item.metrics["start_s"], item.metrics["end_s"]],
+                "仿真时间区间 / s": time_ranges.get(item.rate),
+                "RMSE 验收阈值 / mV": item.threshold or None,
+                "采样点覆盖": "全部提供的实测点" if item.metrics["used"] == item.metrics["total"] else "部分实测点",
+            }
+            for item in entries[:8]
+        ],
+        "共同实测基准对比": scores or [],
+    }
+
+
+def display(run, records, load_into_workspace, review_results):
     st.subheader(f"记录 #{run.record_id} · {run.plan.model}")
     st.text(run.title)
     if run.objective:
@@ -310,6 +348,7 @@ def display(run, records, load_into_workspace):
             st.caption("缺少这条旧记录的原始 BPX，恢复参数库后可导出完整研究包。")
     if not run.results:
         inspect_model(run)
+        review_results("仿真数据", run, [])
         return
     names = ["仿真数据", "模型详情", "实测验证", "版本对比", "研究报告"]
     tab_key = f"view_{run.record_id}"
@@ -324,14 +363,16 @@ def display(run, records, load_into_workspace):
         if not panel.open:
             continue
         with panel:
+            entries, scores = [], None
             if name in {"实测验证", "版本对比", "研究报告"}:
                 entries = research.assessments(run.record_id)
             if name == "模型详情":
                 inspect_model(run)
             elif name == "实测验证":
-                validation(run, entries)
+                selected = validation(run, entries)
+                entries = [selected] if selected else []
             elif name == "版本对比":
-                compare_runs(run, entries, records)
+                scores = compare_runs(run, entries, records)
             elif name == "研究报告":
                 report = archive.report(run, entries)
                 st.download_button("下载研究报告", report, f"report-{run.record_id}.md", "text/markdown",
@@ -345,3 +386,4 @@ def display(run, records, load_into_workspace):
                         st.text(block)
             else:
                 show_data(run)
+            review_results(name, run, entries, scores)
