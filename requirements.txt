@@ -1,0 +1,8 @@
+streamlit==1.69.0
+pybamm[bpx]==26.12.1.0
+pypdf==7.4.2
+altair==6.4.0
+numpy==2.6.0
+pandas==3.1.2
+requests==2.34.2
+pillow==13.0.0
